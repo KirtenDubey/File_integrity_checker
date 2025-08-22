@@ -1,0 +1,184 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<title>File Integrity Checker</title>
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<style>
+  :root{--bg:#0f172a;--card:#111827;--text:#e5e7eb;--muted:#94a3b8;--line:rgba(148,163,184,.18);
+        --accent:#22c55e;--accent2:#38bdf8;--bad:#ef4444;--warn:#f59e0b}
+  *{box-sizing:border-box}
+  body{margin:0;background:linear-gradient(180deg,#0b1220,#0f172a);color:var(--text);
+       font-family:system-ui,-apple-system,Segoe UI,Roboto,Ubuntu,"Helvetica Neue",Arial,sans-serif}
+  .wrap{max-width:980px;margin:40px auto;padding:0 16px}
+  header{display:flex;justify-content:space-between;align-items:flex-end;margin-bottom:18px}
+  h1{margin:0;font-size:28px}
+  .sub{color:var(--muted);margin-top:6px}
+  .card{background:rgba(255,255,255,.04);border:1px solid var(--line);border-radius:16px;
+        padding:18px;backdrop-filter:blur(6px);box-shadow:0 10px 30px rgba(0,0,0,.25)}
+  label{display:block;font-weight:600;margin-top:8px}
+  input,select{width:100%;margin-top:6px;padding:10px 12px;border-radius:10px;border:1px solid var(--line);
+               background:#0b1220;color:var(--text);outline:none}
+  input:focus,select:focus{border-color:var(--accent2);box-shadow:0 0 0 3px rgba(56,189,248,.15)}
+  .grid{display:grid;grid-template-columns:1fr;gap:16px}
+  @media(min-width:860px){.grid{grid-template-columns:2fr 1fr}}
+  .btn{width:100%;margin-top:12px;border:none;border-radius:12px;padding:12px 14px;font-weight:700;cursor:pointer}
+  .primary{background:var(--accent);color:#071014}
+  .secondary{background:var(--accent2);color:#071014}
+  .muted{color:var(--muted)}
+  .mono{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,"Liberation Mono",monospace;color:#cbd5e1}
+  table{width:100%;border-collapse:separate;border-spacing:0;margin-top:12px}
+  th,td{padding:10px;border-bottom:1px solid var(--line);text-align:left}
+  th{color:var(--muted);font-size:12px;text-transform:uppercase;letter-spacing:.04em}
+  .pill{display:inline-block;width:10px;height:10px;border-radius:50%;margin-right:8px;box-shadow:0 0 10px currentColor}
+  .bad{color:var(--bad)} .warn{color:var(--warn)} .ok{color:var(--accent)}
+  .note{font-size:12px;color:var(--muted);margin-top:8px}
+  .footer{margin-top:22px;text-align:center;color:var(--muted);font-size:12px}
+  .row{display:flex;gap:10px}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header>
+    <div>
+      <h1>File Integrity Checker</h1>
+      <div class="sub">Create a trusted baseline, then scan for tampering (added / deleted / modified).</div>
+    </div>
+    <div class="card" style="padding:10px 14px">
+      {% if baseline_meta %}
+        <div class="muted">Baseline:</div>
+        <div class="mono">algo={{ baseline_meta.algorithm }}</div>
+        <div class="mono">count={{ baseline_meta.count }}</div>
+        <div class="mono">{{ baseline_meta.created }}</div>
+      {% else %}
+        <div class="muted">No baseline yet.</div>
+      {% endif %}
+    </div>
+  </header>
+
+  <div class="grid">
+    <section class="card">
+      <label for="paths">Paths (comma-separated)</label>
+      <input id="paths" placeholder="Examples:
+C:\Windows\System32,/etc,/var/www/html,K:\Docs\report.docx" />
+
+      <label for="ex">Excludes (glob, comma-separated)</label>
+      <input id="ex" placeholder="*.log,*.tmp,**/__pycache__/**,**/.git/**" />
+
+      <label for="algo">Hash Algorithm</label>
+      <select id="algo">
+        {% for a in algorithms %}
+        <option value="{{ a }}" {% if a=='sha256' %}selected{% endif %}>{{ a|upper }}</option>
+        {% endfor %}
+      </select>
+
+      <div class="row">
+        <button class="btn primary" onclick="createBaseline()">Create Baseline</button>
+        <button class="btn secondary" onclick="runScan()">Run Scan</button>
+      </div>
+
+      <div class="note">
+        Tips: Enter **full paths**. For Windows paths with spaces, no quotes needed.
+        Single files and directories are both supported. Globs: <span class="mono">*.log</span>, <span class="mono">**/node_modules/**</span>.
+      </div>
+    </section>
+
+    <section class="card" id="baselineBox">
+      <div class="muted">Baseline summary</div>
+      <div id="baselineSummary" class="mono">—</div>
+      <button class="btn" style="background:#334155;color:#e5e7eb" onclick="fetchBaseline()">Refresh Baseline</button>
+    </section>
+  </div>
+
+  <section class="card" id="results" style="margin-top:16px; display:none;">
+    <div class="muted">Scan results</div>
+    <table id="resultsTable">
+      <thead>
+        <tr>
+          <th>Status</th><th>Path</th>
+        </tr>
+      </thead>
+      <tbody></tbody>
+    </table>
+    <div id="scanMeta" class="note mono"></div>
+  </section>
+
+  <div class="footer">Runs locally at <span class="mono">http://127.0.0.1:5000</span></div>
+</div>
+
+<script>
+function val(id){return document.getElementById(id).value.trim();}
+function showBaseline(meta){
+  const box = document.getElementById('baselineSummary');
+  if(!meta){ box.textContent = 'No baseline.'; return; }
+  box.innerHTML = `algo=${meta.algorithm}<br/>count=${meta.count}<br/>${meta.created}`;
+}
+
+async function createBaseline(){
+  const payload = {
+    paths: val('paths'),
+    excludes: val('ex'),
+    algorithm: document.getElementById('algo').value
+  };
+  const r = await fetch('/init', {
+    method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(payload)
+  });
+  const data = await r.json();
+  const msg = data.ok
+    ? `Baseline created. Files hashed: ${data.files_hashed}. Algo: ${data.algorithm}. Time: ${data.elapsed_sec}s`
+    : `Error: ${data.error}`;
+  alert(msg);
+  fetchBaseline();
+}
+
+async function runScan(){
+  const payload = { paths: val('paths'), excludes: val('ex') };
+  const r = await fetch('/scan', {
+    method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(payload)
+  });
+  const data = await r.json();
+  const tableBody = document.querySelector('#resultsTable tbody');
+  tableBody.innerHTML = '';
+
+  if(!data.ok){
+    alert(data.error || 'Scan error');
+    return;
+  }
+
+  const addRow = (statusClass, label, path) => {
+    const tr = document.createElement('tr');
+    const td1 = document.createElement('td');
+    const td2 = document.createElement('td');
+    td1.innerHTML = `<span class="pill ${statusClass}"></span>${label}`;
+    td2.textContent = path;
+    tr.appendChild(td1); tr.appendChild(td2);
+    tableBody.appendChild(tr);
+  };
+
+  data.added.forEach(p => addRow('ok', 'ADDED', p));
+  data.modified.forEach(p => addRow('bad', 'MODIFIED', p));
+  data.deleted.forEach(p => addRow('warn', 'DELETED', p));
+
+  if(data.added.length + data.modified.length + data.deleted.length === 0){
+    const tr = document.createElement('tr');
+    tr.innerHTML = `<td colspan="2" class="muted">No changes detected.</td>`;
+    tableBody.appendChild(tr);
+  }
+
+  document.getElementById('scanMeta').textContent =
+    `scanned=${data.counts.scanned}  added=${data.counts.added}  modified=${data.counts.modified}  deleted=${data.counts.deleted}  algo=${data.algorithm_used}  time=${data.elapsed_sec}s`;
+  document.getElementById('results').style.display = 'block';
+}
+
+async function fetchBaseline(){
+  const r = await fetch('/baseline');
+  if(!r.ok){ showBaseline(null); return; }
+  const data = await r.json();
+  showBaseline(data.baseline.meta);
+}
+
+// auto-load baseline summary on page load
+fetchBaseline();
+</script>
+</body>
+</html>
